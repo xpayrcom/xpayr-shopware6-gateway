@@ -63,16 +63,20 @@ class WebhookController extends StorefrontController
 
         $this->log('Webhook received', ['body_length' => strlen($rawBody)]);
 
-        $webhookSecret = (string) $this->systemConfigService->get('XPayrPlugin.config.webhookSecret');
+        $webhookSecret = trim((string) $this->systemConfigService->get('XPayrPlugin.config.webhookSecret'));
 
-        if (!empty($webhookSecret)) {
+        if ($webhookSecret === '') {
+            // Fail closed: never accept an unsigned webhook.
+            $this->log('Webhook rejected: no webhook secret configured', [], true);
+            return new JsonResponse(['error' => 'Webhook secret not configured'], Response::HTTP_SERVICE_UNAVAILABLE);
+        }
+        {
             $signature = $request->headers->get('X-XPayr-Signature', '');
             $expectedSignature = hash_hmac('sha256', $rawBody, $webhookSecret);
 
             if (!hash_equals($expectedSignature, (string) $signature)) {
                 $this->log('Webhook signature mismatch', [
-                    'expected' => $expectedSignature,
-                    'received' => $signature,
+                    'received_length' => strlen((string) $signature),
                 ], true);
 
                 return new JsonResponse(['error' => 'Invalid signature'], Response::HTTP_UNAUTHORIZED);
