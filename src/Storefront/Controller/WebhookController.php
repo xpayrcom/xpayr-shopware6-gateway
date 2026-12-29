@@ -15,6 +15,7 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Routing\Attribute\Route;
 use Psr\Log\LoggerInterface;
+use XPayrPlugin\Service\XpayrWebhookGuard;
 
 /**
  * Handles XPayr webhook callbacks and payment status notifications.
@@ -70,29 +71,22 @@ class WebhookController extends StorefrontController
             $this->log('Webhook rejected: no webhook secret configured', [], true);
             return new JsonResponse(['error' => 'Webhook secret not configured'], Response::HTTP_SERVICE_UNAVAILABLE);
         }
-        {
-            $signature = $request->headers->get('X-XPayr-Signature', '');
-            $expectedSignature = hash_hmac('sha256', $rawBody, $webhookSecret);
+        if (!XpayrWebhookGuard::verifySignature($rawBody, (string) $request->headers->get('X-XPayr-Signature', ''), $webhookSecret)) {
+            $this->log('Webhook signature mismatch', [], true);
 
-            if (!hash_equals($expectedSignature, (string) $signature)) {
-                $this->log('Webhook signature mismatch', [
-                    'received_length' => strlen((string) $signature),
-                ], true);
-
-                return new JsonResponse(['error' => 'Invalid signature'], Response::HTTP_UNAUTHORIZED);
-            }
+            return new JsonResponse(['error' => 'Invalid signature'], Response::HTTP_UNAUTHORIZED);
         }
 
-        $payload = json_decode($rawBody, true);
-
-        if (!is_array($payload)) {
+        $eventData = XpayrWebhookGuard::parseEvent($rawBody);
+        if ($eventData === null) {
             $this->log('Webhook: invalid JSON body', [], true);
+
             return new JsonResponse(['error' => 'Invalid payload'], Response::HTTP_BAD_REQUEST);
         }
 
-        $event = (string) ($payload['event'] ?? '');
-        $transactionId = (string) ($payload['metadata']['transaction_id'] ?? '');
-        $sessionId = (string) ($payload['session_id'] ?? $payload['id'] ?? '');
+        $event = $eventData['type'];
+        $sessionId = $eventData['session_id'];
+        $transactionId = strtolower((string) ($eventData['metadata']['transaction_id'] ?? ''));
 
         $this->log('Webhook event', [
             'event' => $event,
@@ -100,43 +94,77 @@ class WebhookController extends StorefrontController
             'transaction_id' => $transactionId,
         ]);
 
-        if (empty($transactionId)) {
-            $this->log('Webhook: missing transaction_id in metadata', $payload, true);
+        if ($sessionId === '' || !preg_match('/^[0-9a-f]{32}$/', $transactionId)) {
+            $this->log('Webhook: missing transaction_id or session_id', [], true);
+
             return new JsonResponse(['error' => 'Missing transaction_id'], Response::HTTP_BAD_REQUEST);
         }
+
+        if (!in_array($event, ['payment.completed', 'payment.confirmed', 'payment.failed', 'payment.expired'], true)) {
+            return new JsonResponse(['status' => 'ignored']);
+        }
+        $isPaidEvent = in_array($event, ['payment.completed', 'payment.confirmed'], true);
 
         $context = $salesChannelContext->getContext();
 
         try {
             $criteria = new Criteria([$transactionId]);
-            $result = $this->orderTransactionRepository->search($criteria, $context);
+            $criteria->addAssociation('order');
+            $criteria->addAssociation('stateMachineState');
+            $transaction = $this->orderTransactionRepository->search($criteria, $context)->first();
 
-            if ($result->getTotal() === 0) {
+            if (!$transaction || !$transaction->getOrder()) {
                 $this->log('Webhook: transaction not found', ['id' => $transactionId], true);
+
                 return new JsonResponse(['error' => 'Transaction not found'], Response::HTTP_NOT_FOUND);
             }
 
-            switch ($event) {
-                case 'payment.completed':
-                case 'payment.confirmed':
-                    $this->transactionStateHandler->paid($transactionId, $context);
-                    $this->log('Transaction marked as paid', ['id' => $transactionId]);
-                    break;
+            // A valid signature is not enough: ask the XPayr API about this session and make sure
+            // it belongs to this transaction, is live, and covers the order total.
+            $secretKey = (string) $this->systemConfigService->get('XPayrPlugin.config.secretKey');
+            $currency = (string) $this->systemConfigService->get('XPayrPlugin.config.currency');
+            $api = XpayrWebhookGuard::fetchSession(
+                (string) $this->systemConfigService->get('XPayrPlugin.config.apiBaseUrl'),
+                $secretKey,
+                $sessionId
+            );
+            if (empty($api['ok'])) {
+                $this->log('Webhook not applied: XPayr API could not confirm the session', ['session_id' => $sessionId], true);
 
-                case 'payment.failed':
-                case 'payment.expired':
-                    $this->transactionStateHandler->fail($transactionId, $context);
-                    $this->log('Transaction marked as failed', ['id' => $transactionId]);
-                    break;
+                return new JsonResponse(['error' => 'XPayr API unavailable'], Response::HTTP_SERVICE_UNAVAILABLE);
+            }
 
-                case 'payment.pending':
-                case 'payment.processing':
-                    $this->log('Transaction still processing', ['id' => $transactionId]);
-                    break;
+            $customFields = $transaction->getCustomFields() ?? [];
+            $verdict = XpayrWebhookGuard::evaluate($eventData, $api, [
+                'order_ref' => $transactionId,
+                'ref_keys' => ['transaction_id'],
+                'order_total' => (float) $transaction->getOrder()->getAmountTotal(),
+                'currency' => $currency !== '' ? $currency : 'USDC',
+                'secret_key' => $secretKey,
+                'stored_session' => (string) ($customFields['xpayr_session_id'] ?? ''),
+                'require_paid' => $isPaidEvent,
+            ]);
+            if (empty($verdict['ok'])) {
+                $this->log('Webhook rejected', ['id' => $transactionId, 'reason' => $verdict['reason']], true);
 
-                default:
-                    $this->log('Unknown webhook event: ' . $event, ['id' => $transactionId]);
-                    break;
+                return new JsonResponse(['error' => 'rejected', 'reason' => $verdict['reason']], Response::HTTP_CONFLICT);
+            }
+
+            $state = $transaction->getStateMachineState() ? (string) $transaction->getStateMachineState()->getTechnicalName() : '';
+            if ($isPaidEvent && $state === 'paid') {
+                return new JsonResponse(['status' => 'ok', 'already' => true]);
+            }
+            if (!in_array($state, ['open', 'in_progress', 'unconfirmed', 'reminded'], true)) {
+                // Paid, cancelled or refunded transactions are never changed by a webhook.
+                return new JsonResponse(['status' => 'ignored', 'reason' => 'transaction_not_awaiting_payment']);
+            }
+
+            if ($isPaidEvent) {
+                $this->transactionStateHandler->paid($transactionId, $context);
+                $this->log('Transaction marked as paid', ['id' => $transactionId, 'session_id' => $sessionId]);
+            } else {
+                $this->transactionStateHandler->fail($transactionId, $context);
+                $this->log('Transaction marked as failed', ['id' => $transactionId]);
             }
         } catch (\Exception $e) {
             $this->log('Webhook processing error: ' . $e->getMessage(), [

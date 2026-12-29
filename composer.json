@@ -1,6 +1,7 @@
 {
     "name": "xpayr/shopware6-payment-gateway",
     "description": "XPayr Crypto Payment Gateway for Shopware 6. Accept non-custodial crypto payments via hosted checkout.",
+    "version": "1.0.2",
     "type": "shopware-platform-plugin",
     "license": "MIT",
     "homepage": "https://xpayr.com/developers",

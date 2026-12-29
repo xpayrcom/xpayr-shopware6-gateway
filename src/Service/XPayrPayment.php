@@ -88,7 +88,7 @@ class XPayrPayment extends AbstractPaymentHandler
         $transactionId = $transaction->getOrderTransactionId();
 
         // Use a short custom return URL to prevent JWT truncation by external APIs
-        $appUrl = rtrim((string) ($_ENV['APP_URL'] ?? 'https://3web3.site/sw'), '/');
+        $appUrl = rtrim((string) ($_ENV['APP_URL'] ?? $request->getSchemeAndHttpHost()), '/');
         $successUrl = $appUrl . '/xpayr/return?tid=' . $transactionId . '&status=completed';
         $cancelUrl = $appUrl . '/xpayr/return?tid=' . $transactionId . '&status=cancelled';
 
@@ -154,6 +154,14 @@ class XPayrPayment extends AbstractPaymentHandler
             'payment_url' => $paymentUrl,
         ]);
 
+        if ($sessionId !== '') {
+            // Remember which XPayr session belongs to this transaction; the webhook is checked against it.
+            $this->orderTransactionRepository->update([[
+                'id' => $transactionId,
+                'customFields' => ['xpayr_session_id' => $sessionId],
+            ]], $context);
+        }
+
         $this->transactionStateHandler->process($transactionId, $context);
 
         return new RedirectResponse($paymentUrl);
@@ -178,11 +186,8 @@ class XPayrPayment extends AbstractPaymentHandler
             'payment_status' => $paymentStatus,
         ]);
 
-        if ($paymentStatus === 'completed' || $paymentStatus === 'confirmed') {
-            $this->transactionStateHandler->paid($transactionId, $context);
-        } elseif ($paymentStatus === 'failed' || $paymentStatus === 'expired') {
-            $this->transactionStateHandler->fail($transactionId, $context);
-        }
+        // The return request is controlled by the customer's browser, so it never changes the
+        // payment state. Only the signed webhook, confirmed against the XPayr API, does.
     }
 
     /**
